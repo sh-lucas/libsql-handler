@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -217,6 +219,61 @@ func TestHranaCTENamedLikeVerb(t *testing.T) {
 	r := s.exec("WITH replace AS (SELECT 1) SELECT * FROM replace")
 	if r.AffectedRowCount != 0 || r.LastInsertRowid != nil {
 		t.Fatalf("SELECT reported affected=%d rowid=%v", r.AffectedRowCount, r.LastInsertRowid)
+	}
+}
+
+// The WAL checkpoint used to run with the DSN's busy timeout, waiting for open
+// read transactions while holding the write lock: one idle reader (DBeaver in
+// manual commit) made every other client's writes fail with SQLITE_BUSY.
+func TestCheckpointDoesNotBlockWriters(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	e := newEnvDSN(t, "file:"+path+"?_pragma=busy_timeout(10000)", 0)
+	writer, reader := e.client(true), e.client(true)
+	writer.mustExec("CREATE TABLE t (x)")
+	reader.mustExec("BEGIN", "SELECT * FROM t")
+	for range 2 {
+		writer.mustExec("INSERT INTO t VALUES (1)")
+		time.Sleep(1200 * time.Millisecond) // the checkpoint starts after 1 s of silence
+		start := time.Now()
+		writer.mustExec("INSERT INTO t VALUES (2)")
+		if d := time.Since(start); d > time.Second {
+			t.Fatalf("a write waited %v for the checkpoint", d)
+		}
+	}
+
+	// Without readers it still empties the WAL, and the pool's own connections
+	// keep their timeout.
+	reader.mustExec("COMMIT")
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if fi, err := os.Stat(path + "-wal"); err == nil && fi.Size() == 0 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the WAL was never truncated")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond) // let the checkpoint return its connection
+	var timeout int
+	if err := e.db.QueryRow("PRAGMA busy_timeout").Scan(&timeout); err != nil || timeout != 10000 {
+		t.Fatalf("busy_timeout = %d, err = %v", timeout, err)
+	}
+}
+
+// A one-shot stream used to close the only open connection, so SQLite
+// checkpointed and deleted the WAL on every request.
+func TestOneShotStreamsKeepTheWALOpen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "test.db")
+	e := newEnvDSN(t, path, 0)
+	for i := range 5 {
+		e.stream().run(execSQL("CREATE TABLE IF NOT EXISTS t (x)"), execSQL("INSERT INTO t VALUES (1)"), closeReq)
+		if _, err := os.Stat(path + "-wal"); err != nil {
+			t.Fatalf("after request %d: %v", i, err)
+		}
+	}
+	if stats := e.db.Stats(); stats.InUse > 1 || stats.OpenConnections > 2 { // the checkpoint may be running
+		t.Fatalf("connections leaked: %+v", stats)
 	}
 }
 

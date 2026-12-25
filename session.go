@@ -223,6 +223,7 @@ func (h *LibSQLHandler) closeSession(s *session) {
 		delete(h.sessions, s.key)
 	}
 	h.mu.Unlock()
+	h.keepWALOpen()
 	s.discard()
 }
 

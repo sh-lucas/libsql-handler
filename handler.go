@@ -10,6 +10,8 @@ package libsqlhandler
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -32,6 +34,7 @@ const (
 // LibSQLHandler is an http.Handler serving the libSQL HTTP protocols.
 type LibSQLHandler struct {
 	db             *sql.DB
+	wal            bool // the database is in WAL mode
 	log            *slog.Logger
 	sessionTimeout time.Duration
 	maxSessions    int
@@ -103,9 +106,11 @@ func New(db *sql.DB, opts ...Option) *LibSQLHandler {
 
 	// WAL lets other sessions keep reading while one holds a write transaction.
 	ctx, cancel := context.WithTimeout(h.ctx, acquireTimeout)
-	if _, err := db.ExecContext(ctx, "PRAGMA journal_mode = WAL"); err != nil {
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode = WAL").Scan(&mode); err != nil {
 		h.log.Warn("enabling WAL failed", "err", err)
 	}
+	h.wal = strings.EqualFold(mode, "wal")
 	cancel()
 
 	h.wg.Add(2)
@@ -227,10 +232,58 @@ func (h *LibSQLHandler) checkpointWAL() {
 		case <-h.checkpoint:
 			timer.Reset(checkpointDelay)
 		case <-timer.C:
-			ctx, cancel := context.WithTimeout(h.ctx, acquireTimeout)
-			// Fails with SQLITE_BUSY while a session holds a transaction; the next quiet period retries.
-			_, _ = h.db.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
-			cancel()
+			h.runCheckpoint()
 		}
+	}
+}
+
+func (h *LibSQLHandler) runCheckpoint() {
+	ctx, cancel := context.WithTimeout(h.ctx, acquireTimeout)
+	defer cancel()
+	conn, err := h.db.Conn(ctx)
+	if err != nil {
+		return
+	}
+	defer conn.Close()
+
+	// A checkpoint waits for open read transactions holding the write lock, so
+	// with a busy timeout (from the DSN, or the driver's default) it would lock
+	// every writer out meanwhile. Without one it gives up at once with
+	// SQLITE_BUSY, and the next quiet period retries.
+	var timeout int64
+	if err := conn.QueryRowContext(ctx, "PRAGMA busy_timeout").Scan(&timeout); err != nil {
+		return
+	}
+	if timeout > 0 {
+		// The app shares the pool: restore the timeout even if ctx is done, and
+		// drop the connection if that fails.
+		defer func() {
+			if _, err := conn.ExecContext(context.Background(), fmt.Sprintf("PRAGMA busy_timeout = %d", timeout)); err != nil {
+				_ = conn.Raw(func(any) error { return driver.ErrBadConn })
+			}
+		}()
+		if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
+			return
+		}
+	}
+	_, _ = conn.ExecContext(ctx, "PRAGMA wal_checkpoint(TRUNCATE)")
+}
+
+// keepWALOpen leaves an idle connection in the pool if the caller is about to
+// close the only one. Closing the last connection makes SQLite checkpoint and
+// delete the WAL, which one-shot streams would pay for on every request.
+func (h *LibSQLHandler) keepWALOpen() {
+	stats := h.db.Stats()
+	if !h.wal || stats.OpenConnections > 1 || stats.MaxOpenConnections == 1 {
+		return
+	}
+	// Opening one takes well under a millisecond. Don't wait if someone else took
+	// the last slot of a small pool: the caller may hold the write lock.
+	ctx, cancel := context.WithTimeout(h.ctx, 50*time.Millisecond)
+	defer cancel()
+	if conn, err := h.db.Conn(ctx); err == nil {
+		// SQLite opens the WAL on the first read.
+		_, _ = conn.ExecContext(ctx, "PRAGMA user_version")
+		_ = conn.Close()
 	}
 }

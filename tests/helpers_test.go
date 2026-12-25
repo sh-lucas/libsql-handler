@@ -30,7 +30,12 @@ type env struct {
 // connection sees the same data). maxOpen <= 0 leaves the pool unbounded.
 func newEnv(t testing.TB, maxOpen int, opts ...libsqlhandler.Option) *env {
 	t.Helper()
-	db, err := sql.Open("sqlite", filepath.Join(t.TempDir(), "test.db"))
+	return newEnvDSN(t, filepath.Join(t.TempDir(), "test.db"), maxOpen, opts...)
+}
+
+func newEnvDSN(t testing.TB, dsn string, maxOpen int, opts ...libsqlhandler.Option) *env {
+	t.Helper()
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		t.Fatal(err)
 	}
