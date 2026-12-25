@@ -1,6 +1,7 @@
 package libsqlhandler
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -192,20 +193,22 @@ func columns(types []*sql.ColumnType, restore func(string) string) []hranaCol {
 // execCollect runs a statement and returns its whole result.
 func (s *session) execCollect(ctx context.Context, st *hranaStmt) (*hranaStmtResult, *hranaError, error) {
 	start := time.Now()
-	res := &hranaStmtResult{Cols: []hranaCol{}, Rows: [][]outValue{}}
+	res := &hranaStmtResult{Cols: []hranaCol{}}
+	rows := bytes.NewBufferString("[")
 	sum, herr, err := s.execStmt(ctx, st,
 		func(cols []hranaCol) error { res.Cols = cols; return nil },
 		func(vals []any) error {
-			row := make([]outValue, len(vals))
-			for i, v := range vals {
-				row[i] = outValue{v}
+			if rows.Len() > 1 {
+				rows.WriteByte(',')
 			}
-			res.Rows = append(res.Rows, row)
+			rows.Write(appendRow(rows.AvailableBuffer(), vals))
 			return nil
 		})
 	if herr != nil || err != nil {
 		return nil, herr, err
 	}
+	rows.WriteByte(']')
+	res.Rows = rows.Bytes()
 	res.AffectedRowCount = sum.affectedRows
 	if sum.lastRowid != nil {
 		id := strconv.FormatInt(*sum.lastRowid, 10)

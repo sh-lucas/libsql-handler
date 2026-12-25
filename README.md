@@ -96,6 +96,7 @@ or create a LibSQL connection in DBeaver with that URL.
 ## Development
 
 - `just test` runs the suite with `-race`; `just check` adds vet and gofmt.
+- `go test -run XXX -bench . ./tests` runs the benchmarks.
 - `just sqld` starts a real sqld in docker on `:8085`; `just test-sqld` then
   replays the v1, Hrana and cursor cases against both and compares the
   responses, and `just fuzz-sqld Values 5m` / `just fuzz-sqld Describe 5m`

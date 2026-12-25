@@ -248,11 +248,6 @@ type cursorStepError struct {
 	Error *hranaError `json:"error"`
 }
 
-type cursorRow struct {
-	Type string     `json:"type"`
-	Row  []outValue `json:"row"`
-}
-
 type cursorError struct {
 	Type  string      `json:"type"`
 	Error *hranaError `json:"error"`
@@ -311,15 +306,14 @@ func (h *LibSQLHandler) serveHranaCursor(w http.ResponseWriter, r *http.Request)
 		h.endStream(s, true)
 		return
 	}
+	var line []byte // reused for every row
 	err = s.runBatch(req.Batch, func(i int, st *hranaStmt) (bool, error) {
 		sum, herr, err := s.execStmt(ctx, st,
 			func(cols []hranaCol) error { return enc.Encode(cursorStepBegin{"step_begin", i, cols}) },
 			func(vals []any) error {
-				row := make([]outValue, len(vals))
-				for j, v := range vals {
-					row[j] = outValue{v}
-				}
-				return enc.Encode(cursorRow{"row", row})
+				line = appendRow(append(line[:0], `{"type":"row","row":`...), vals)
+				_, err := bw.Write(append(line, "}\n"...))
+				return err
 			})
 		if err != nil {
 			return false, err

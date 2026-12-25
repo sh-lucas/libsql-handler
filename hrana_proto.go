@@ -8,6 +8,7 @@ import (
 	"math"
 	"strconv"
 	"time"
+	"unicode/utf8"
 )
 
 // Hrana JSON structures (docs: libsql/docs/HRANA_3_SPEC.md). Unknown fields
@@ -190,10 +191,17 @@ func (v *hranaValue) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// outValue encodes a value read from SQLite.
-type outValue struct{ v any }
-
-func (v outValue) MarshalJSON() ([]byte, error) { return appendValue(nil, v.v), nil }
+// appendRow encodes a row read from SQLite.
+func appendRow(b []byte, vals []any) []byte {
+	b = append(b, '[')
+	for i, v := range vals {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = appendValue(b, v)
+	}
+	return append(b, ']')
+}
 
 func appendValue(b []byte, v any) []byte {
 	switch x := v.(type) {
@@ -231,9 +239,27 @@ func appendValue(b []byte, v any) []byte {
 
 func appendText(b []byte, s string) []byte {
 	b = append(b, `{"type":"text","value":`...)
-	enc, _ := json.Marshal(s)
-	b = append(b, enc...)
+	if plainText(s) {
+		b = append(b, '"')
+		b = append(b, s...)
+		b = append(b, '"')
+	} else {
+		enc, _ := json.Marshal(s)
+		b = append(b, enc...)
+	}
 	return append(b, '}')
+}
+
+// plainText reports whether encoding/json would write s unchanged: printable
+// ASCII with nothing to escape.
+func plainText(s string) bool {
+	for i := 0; i < len(s); i++ {
+		switch c := s[i]; {
+		case c < ' ' || c >= utf8.RuneSelf, c == '"', c == '\\', c == '<', c == '>', c == '&':
+			return false
+		}
+	}
+	return true
 }
 
 // appendFloat formats like encoding/json.
@@ -261,13 +287,13 @@ type hranaCol struct {
 }
 
 type hranaStmtResult struct {
-	Cols             []hranaCol   `json:"cols"`
-	Rows             [][]outValue `json:"rows"`
-	AffectedRowCount int64        `json:"affected_row_count"`
-	LastInsertRowid  *string      `json:"last_insert_rowid"`
-	RowsRead         int64        `json:"rows_read"`
-	RowsWritten      int64        `json:"rows_written"`
-	QueryDurationMs  float64      `json:"query_duration_ms"`
+	Cols             []hranaCol      `json:"cols"`
+	Rows             json.RawMessage `json:"rows"` // encoded as they are read, so values are not kept twice
+	AffectedRowCount int64           `json:"affected_row_count"`
+	LastInsertRowid  *string         `json:"last_insert_rowid"`
+	RowsRead         int64           `json:"rows_read"`
+	RowsWritten      int64           `json:"rows_written"`
+	QueryDurationMs  float64         `json:"query_duration_ms"`
 }
 
 type hranaBatchResult struct {
