@@ -24,6 +24,9 @@ const (
 	// pool turns into a 503 instead of a hung request.
 	acquireTimeout  = 5 * time.Second
 	checkpointDelay = time.Second
+	// closeWriteGrace is how long Close lets in-flight responses finish; a
+	// client that stopped reading would block it forever.
+	closeWriteGrace = 3 * time.Second
 )
 
 // LibSQLHandler is an http.Handler serving the libSQL HTTP protocols.
@@ -189,9 +192,17 @@ func (h *LibSQLHandler) enter(w http.ResponseWriter, r *http.Request, fail func(
 	h.mu.Unlock()
 
 	ctx, cancel := context.WithCancel(r.Context())
-	stop := context.AfterFunc(h.ctx, cancel)
+	rc := http.NewResponseController(w)
+	closing := make(chan struct{})
+	stop := context.AfterFunc(h.ctx, func() {
+		defer close(closing)
+		cancel()
+		_ = rc.SetWriteDeadline(time.Now().Add(closeWriteGrace))
+	})
 	return ctx, func() {
-		stop()
+		if !stop() {
+			<-closing // w must not be used once the request is over
+		}
 		cancel()
 		h.requests.Done()
 		select {

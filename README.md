@@ -85,7 +85,7 @@ or create a LibSQL connection in DBeaver with that URL.
   - sqld rejects some statements its own parser does not support (e.g.
     `CREATE TEMP TABLE`); the handler passes everything to SQLite.
 - **Close** interrupts running queries, rolls back every session and waits for
-  in-flight requests.
+  in-flight requests, giving clients 3 s to take the rest of their responses.
 - **Drivers.** Only `database/sql` is used, so any SQLite driver works, but
   the test suite runs with modernc.org/sqlite: its assertions on Hrana error
   codes and DATETIME values are specific to it (other drivers report

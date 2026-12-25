@@ -264,3 +264,41 @@ func TestV1NoticesDisconnectAfterChunkedBody(t *testing.T) {
 		t.Fatalf("write lock still held: %s", res.Error)
 	}
 }
+
+// Close used to hang on a client that stopped reading its response.
+func TestCloseDoesNotWaitForStuckReaders(t *testing.T) {
+	const query = "SELECT hex(zeroblob(20000000)) AS x" // too big for the socket buffers
+	for path, body := range map[string]string{
+		"/":            `{"statements": ["` + query + `"]}`,
+		"/v3/pipeline": `{"requests": [{"type": "execute", "stmt": {"sql": "` + query + `"}}]}`,
+		"/v3/cursor":   `{"batch": {"steps": [{"stmt": {"sql": "` + query + `"}}]}}`,
+	} {
+		t.Run(path, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, 0)
+			conn, err := net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer conn.Close()
+			fmt.Fprintf(conn, "POST %s HTTP/1.1\r\nHost: x\r\nContent-Length: %d\r\n\r\n%s", path, len(body), body)
+			// Once part of the value arrives, the handler is stuck writing the rest.
+			for seen := ""; !strings.Contains(seen, "000000"); {
+				buf := make([]byte, 1024)
+				n, err := conn.Read(buf)
+				if err != nil {
+					t.Fatal(err)
+				}
+				seen += string(buf[:n])
+			}
+
+			closed := make(chan struct{})
+			go func() { e.h.Close(); close(closed) }()
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close is waiting on a client that does not read")
+			}
+		})
+	}
+}
