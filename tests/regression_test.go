@@ -219,3 +219,48 @@ func TestHranaCTENamedLikeVerb(t *testing.T) {
 		t.Fatalf("SELECT reported affected=%d rowid=%v", r.AffectedRowCount, r.LastInsertRowid)
 	}
 }
+
+// A v1 client that gives up on its first request never got the session
+// cookie, so the transaction it opened held the write lock until the timeout.
+func TestV1CanceledFirstRequestReleasesItsSession(t *testing.T) {
+	e := newEnv(t, 0)
+	e.client(true).mustExec("CREATE TABLE t (x)")
+	body := `{"statements": ["BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "` + endless + `"]}`
+	for range 2 {
+		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
+		defer cancel()
+		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, e.srv.URL, strings.NewReader(body))
+		if resp, err := http.DefaultClient.Do(req); err == nil {
+			resp.Body.Close()
+			t.Fatal("the endless query returned")
+		}
+		// Waits up to busy_timeout (5 s) for the lock.
+		if res := e.client(false).exec("INSERT INTO t VALUES (2)")[0]; res.Error != "" {
+			t.Fatalf("write lock still held: %s", res.Error)
+		}
+	}
+	if n := e.client(false).scalar("SELECT count(*) FROM t"); n != 2.0 {
+		t.Fatalf("count = %v (want only the outside rows)", n)
+	}
+}
+
+// A disconnect goes unnoticed until the body is drained, and the end of a
+// chunked body may come after the JSON, in its own packet.
+func TestV1NoticesDisconnectAfterChunkedBody(t *testing.T) {
+	e := newEnv(t, 0)
+	e.client(true).mustExec("CREATE TABLE t (x)")
+	conn, err := net.Dial("tcp", strings.TrimPrefix(e.srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := `{"statements": ["BEGIN IMMEDIATE", "` + endless + `"]}`
+	fmt.Fprintf(conn, "POST / HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", len(body), body)
+	time.Sleep(100 * time.Millisecond)
+	io.WriteString(conn, "0\r\n\r\n")
+	time.Sleep(100 * time.Millisecond) // let the query start
+	conn.Close()
+	if res := e.client(false).exec("INSERT INTO t VALUES (2)")[0]; res.Error != "" {
+		e.h.Close() // interrupts the query, which the cleanup would wait for
+		t.Fatalf("write lock still held: %s", res.Error)
+	}
+}

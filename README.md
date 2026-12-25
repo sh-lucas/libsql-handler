@@ -40,8 +40,9 @@ or create a LibSQL connection in DBeaver with that URL.
   Idle sessions are rolled back and dropped after the timeout. An idle session
   without a transaction is replaced silently. If the session had a transaction
   open, the client's next request fails with `409` and runs nothing, so the
-  rest of the transaction is never autocommitted on a fresh session. After a
-  process restart, all sessions are simply new.
+  rest of the transaction is never autocommitted on a fresh session. A client
+  that disconnects during its first request, before getting the cookie, has its
+  session rolled back. After a process restart, all sessions are simply new.
 - **Capacity.** Each session or stream holds one pool connection. The session limit is
   `min(WithMaxSessions, MaxOpenConns-1)`, leaving one connection free for WAL
   checkpoints. At the limit, the oldest session of a client that never sent its

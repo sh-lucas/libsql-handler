@@ -185,6 +185,7 @@ func TestInvalidParamsRejectTheWholeRequest(t *testing.T) {
 		`[{"foo": 1}]`,
 		`[[1, 2]]`,
 		`"scalar"`,
+		`[1, 1e400]`, // used to bind Inf; sqld rejects it too
 	} {
 		status, body := c.post(`{"statements": ["INSERT INTO t VALUES (1, 1)", {"q": "INSERT INTO t VALUES (?, ?)", "params": ` + params + `}]}`)
 		if status != http.StatusBadRequest || !strings.Contains(body, "params") && !strings.Contains(body, "param") {

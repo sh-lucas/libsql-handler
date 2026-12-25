@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"math"
 	"net/http"
@@ -29,6 +30,11 @@ func (h *LibSQLHandler) serveV1(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
+	// net/http only notices that the client went away once the body is drained.
+	if _, err := io.Copy(io.Discard, r.Body); err != nil {
+		writeError(w, http.StatusBadRequest, "reading request body: "+err.Error())
+		return
+	}
 	ctx, done, ok := h.enter(w, r, writeError)
 	if !ok {
 		return
@@ -48,7 +54,14 @@ func (h *LibSQLHandler) serveV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results := runBatch(ctx, h.log, s.conn, req.Statements)
-	h.release(s)
+	if ctx.Err() != nil && !s.reused.Load() {
+		// The client went away without getting the cookie of its new session, so
+		// nobody can end a transaction left open in it.
+		h.closeSession(s)
+		s.mu.Unlock()
+	} else {
+		h.release(s)
+	}
 
 	body, err := json.Marshal(results)
 	if err != nil {
@@ -136,7 +149,10 @@ func sqlValue(v any) (any, error) {
 		if i, err := x.Int64(); err == nil {
 			return i, nil
 		}
-		f, _ := x.Float64()
+		f, err := x.Float64()
+		if err != nil {
+			return nil, fmt.Errorf("invalid number param: %w", err)
+		}
 		return f, nil
 	case map[string]any:
 		// sqld's blob form, the same one used in results.
