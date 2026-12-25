@@ -54,14 +54,17 @@ func (h *LibSQLHandler) serveV1(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	results := runBatch(ctx, h.log, s.conn, req.Statements)
-	if ctx.Err() != nil && !s.reused.Load() {
-		// The client went away without getting the cookie of its new session, so
-		// nobody can end a transaction left open in it.
+	if ctx.Err() != nil && !s.reused.Load() && s.inTx() {
+		// The client likely went away without getting the cookie of its new
+		// session, so nobody could end the transaction left open in it.
 		h.closeSession(s)
 		s.mu.Unlock()
-	} else {
-		h.release(s)
+		// After a timeout set by the app, or Close, it is still there: tell it.
+		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Path: "/", MaxAge: -1})
+		writeError(w, http.StatusServiceUnavailable, "request canceled, its open transaction was rolled back")
+		return
 	}
+	h.release(s)
 
 	body, err := json.Marshal(results)
 	if err != nil {

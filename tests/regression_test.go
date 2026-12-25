@@ -7,6 +7,9 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/cookiejar"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -298,6 +301,45 @@ func TestV1CanceledFirstRequestReleasesItsSession(t *testing.T) {
 	}
 	if n := e.client(false).scalar("SELECT count(*) FROM t"); n != 2.0 {
 		t.Fatalf("count = %v (want only the outside rows)", n)
+	}
+}
+
+// With a timeout middleware around the handler the client is still there to read
+// the response: it must not look like success, nor carry the dead session's cookie.
+func TestV1TimedOutFirstRequestReportsTheRollback(t *testing.T) {
+	e := newEnv(t, 0)
+	e.client(true).mustExec("CREATE TABLE t (x)")
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 200*time.Millisecond)
+		defer cancel()
+		e.h.ServeHTTP(w, r.WithContext(ctx))
+	}))
+	defer srv.Close()
+	jar, _ := cookiejar.New(nil)
+	post := func(body string) int {
+		resp, err := (&http.Client{Jar: jar}).Post(srv.URL, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	if code := post(`{"statements": ["BEGIN IMMEDIATE", "INSERT INTO t VALUES (1)", "` + endless + `"]}`); code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want 503: the transaction was rolled back", code)
+	}
+	u, _ := url.Parse(srv.URL)
+	if c := jar.Cookies(u); len(c) != 0 {
+		t.Errorf("the client kept the cookie of a dead session: %v", c)
+	}
+	if n := e.client(false).scalar("SELECT count(*) FROM t"); n != 0.0 {
+		t.Errorf("count = %v, want 0", n)
+	}
+	// Nothing to lose without a transaction: the results and the session stay.
+	if code := post(`{"statements": ["INSERT INTO t VALUES (2)", "` + endless + `"]}`); code != http.StatusOK {
+		t.Errorf("status without a transaction = %d, want 200", code)
+	}
+	if c := jar.Cookies(u); len(c) != 1 {
+		t.Errorf("session cookie missing: %v", c)
 	}
 }
 
